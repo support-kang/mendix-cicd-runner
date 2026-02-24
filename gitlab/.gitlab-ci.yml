@@ -1,0 +1,132 @@
+# CI/CD를 위한 깃랩 설정 파일.
+
+image: registry.<your-domain>.com/<your-username>/ci-runner:latest
+
+services:
+  - name: docker:24.0.5-dind
+    alias: docker
+
+variables:
+  # 커스텀 레지스트리 및 리포지토리 설정
+  # 주소 변경 시 여기만 수정하면 됩니다.
+  CUSTOM_REGISTRY_HOST: "registry.<your-domain>.com"
+  RUNNER_REPO_PATH: "gitlab.<your-domain>.com/<your-username>/ci-runner.git"
+
+  # [핵심] TLS(HTTPS) 인증서 생성 비활성화
+  DOCKER_TLS_CERTDIR: ""
+  # [핵심] 비보안 포트(2375) 사용 강제
+  DOCKER_HOST: "tcp://docker:2375"
+  # 성능 향상
+  DOCKER_DRIVER: overlay2
+
+  # 기존 변수들
+  KUBE_CONFIG: "$KUBE_CONFIG_PROD"
+  APP_IMAGE: "$CI_REGISTRY_IMAGE:$CI_PIPELINE_IID"
+  BUILDPACK_REPO_URL: "https://${RUNNER_REPO_PATH}"
+
+  # Base Image Versioning & Caching
+  ROOTFS_VERSION: "v1"
+  # Buildpack Version
+  CF_BUILDPACK_VERSION: "v5.0.26"
+  ROOTFS_APP_IMAGE: "$CI_REGISTRY_IMAGE/rootfs-app:$ROOTFS_VERSION"
+  ROOTFS_BUILDER_IMAGE: "$CI_REGISTRY_IMAGE/rootfs-builder:$ROOTFS_VERSION"
+
+stages:
+  - build
+  - deploy
+
+# ----------------------------------------------------------------
+# 빌드 스테이지
+# ----------------------------------------------------------------
+build-mendix:
+  stage: build
+  rules:
+    - if: $CI_COMMIT_BRANCH == "main"
+  script:
+    - echo "=== 0. Network & Docker Debugging ==="
+    - ip link | grep mtu || true
+    - curl -I https://github.com || echo "Curl to GitHub failed on Runner"
+    - docker info || true
+
+    - echo "=== 0.5. Waiting for Docker Daemon ==="
+    - |
+      for i in $(seq 1 30); do
+          if docker info > /dev/null 2>&1; then
+              echo "Docker daemon is up!"
+              break
+          fi
+          echo "Waiting for Docker daemon... $i/30"
+          sleep 1
+      done
+    - docker info
+    - echo "=== 1. Docker Login ==="
+    - docker login -u $CI_REGISTRY_USER -p $CI_REGISTRY_PASSWORD $CI_REGISTRY
+
+    - echo "=== 2. Buildpack 가져오기 ==="
+    - git clone https://gitlab-ci-token:${CI_JOB_TOKEN}@${RUNNER_REPO_PATH} docker-buildpack
+
+    - echo "=== 2.5. Base Images 준비 (캐싱 활용) ==="
+    # 캐시용 이미지 Pull (실패해도 진행)
+    - docker pull $ROOTFS_APP_IMAGE || true
+    - docker pull $ROOTFS_BUILDER_IMAGE || true
+
+    - echo "=== 2.1. Preparing Build Cache ==="
+    - cd docker-buildpack/docker-buildpack
+    - mkdir -p build-cache
+    - curl -fsSL "https://github.com/mendix/cf-mendix-buildpack/releases/download/${CF_BUILDPACK_VERSION}/cf-mendix-buildpack.zip" -o build-cache/cf-mendix-buildpack.zip
+    - cd ../..
+
+    - |
+      if docker image inspect $ROOTFS_APP_IMAGE > /dev/null 2>&1 && docker image inspect $ROOTFS_BUILDER_IMAGE > /dev/null 2>&1; then
+        echo "✅ Base images already exist. Skipping build."
+      else
+        echo "⚠️ Base images missing or incomplete. Starting build..."
+        
+        cd docker-buildpack/docker-buildpack
+        
+        # Base Image 빌드 (캐시 사용)
+        docker build --cache-from $ROOTFS_APP_IMAGE -t $ROOTFS_APP_IMAGE -f rootfs-app.dockerfile .
+        docker build --cache-from $ROOTFS_BUILDER_IMAGE -t $ROOTFS_BUILDER_IMAGE -f rootfs-builder.dockerfile .
+        
+        # 레지스트리에 저장 (다음 빌드 캐시용)
+        docker push $ROOTFS_APP_IMAGE
+        docker push $ROOTFS_BUILDER_IMAGE
+        
+        cd ../..
+      fi
+
+    - echo "=== 3. Mendix 앱 빌드 ==="
+    - cd docker-buildpack/docker-buildpack
+    - python3 build.py --source $CI_PROJECT_DIR --destination $CI_PROJECT_DIR/build-context build-mda-dir
+    - cd $CI_PROJECT_DIR
+
+    - echo "=== 4. Docker Image 빌드 및 Push ==="
+    # provenance 끄기
+    - docker build --provenance=false --build-arg ROOTFS_IMAGE=$ROOTFS_APP_IMAGE --build-arg BUILDER_ROOTFS_IMAGE=$ROOTFS_BUILDER_IMAGE -t $APP_IMAGE build-context
+    - docker push $APP_IMAGE
+
+    # Latest 태그 추가 및 Push (편의성 제공)
+    - docker tag $APP_IMAGE $CI_REGISTRY_IMAGE:latest
+    - docker push $CI_REGISTRY_IMAGE:latest
+
+# ----------------------------------------------------------------
+# 배포 스테이지
+# ----------------------------------------------------------------
+deploy-mendix:
+  stage: deploy
+  rules:
+    - if: $CI_COMMIT_BRANCH == "main"
+  script:
+    - echo "=== Deploying to Remote K3s ==="
+    - chmod 600 $KUBE_CONFIG
+
+    # K3s 레지스트리 인증 Secret 자동 생성/갱신 (존재하면 덮어쓰기)
+    - echo "Creating/Updating Docker Registry Secret..."
+    - kubectl --kubeconfig $KUBE_CONFIG create secret docker-registry gitlab-auth --docker-server=$CI_REGISTRY --docker-username=$CI_REGISTRY_USER --docker-password=$CI_REGISTRY_PASSWORD --dry-run=client -o yaml | kubectl --kubeconfig $KUBE_CONFIG apply -f -
+
+    - kubectl --kubeconfig $KUBE_CONFIG apply -f k8s/mendix-app.yaml
+    - kubectl --kubeconfig $KUBE_CONFIG apply -f k8s/postgre-test.yaml
+    - kubectl --kubeconfig $KUBE_CONFIG set image deployment/mendix-app mendix-app=$APP_IMAGE
+
+    # 배포 상태 확인 (실패 시 디버깅 정보 출력)
+    - kubectl --kubeconfig $KUBE_CONFIG rollout status deployment/mendix-app || (echo "Deployment failed! Fetching pod status..." && kubectl --kubeconfig $KUBE_CONFIG get pods && kubectl --kubeconfig $KUBE_CONFIG describe pods -l app=mendix-app && exit 1)

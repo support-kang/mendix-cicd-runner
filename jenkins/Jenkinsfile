@@ -1,0 +1,157 @@
+pipeline {
+    agent any
+
+    environment {
+        // --- 1. 환경 변수 설정 (GitLab CI와 동일) ---
+        // 레지스트리 설정 (Jenkins Credentials ID 필요: docker-registry-credentials)
+        CI_REGISTRY_IMAGE = "registry.<your-domain>.com/<your-username>/mendix-cicd-example"
+        RUNNER_REPO_PATH = "https://gitlab.<your-domain>.com/<your-username>/ci-runner.git"
+        
+        // Base Image Versioning & Caching
+        ROOTFS_VERSION = "v1"
+        CF_BUILDPACK_VERSION = "v5.0.26"
+        ROOTFS_APP_IMAGE = "${CI_REGISTRY_IMAGE}/rootfs-app:${ROOTFS_VERSION}"
+        ROOTFS_BUILDER_IMAGE = "${CI_REGISTRY_IMAGE}/rootfs-builder:${ROOTFS_VERSION}"
+        
+        // App Image
+        APP_IMAGE = "${CI_REGISTRY_IMAGE}:${BUILD_NUMBER}"
+        
+        // Kube Config (Jenkins File Credential ID 필요: kubeconfig-file)
+        KUBE_CONFIG = credentials('kubeconfig-file')
+    }
+
+    stages {
+        stage('Initialize & Prepare') {
+            steps {
+                script {
+                    echo "=== 1. Initialization ==="
+                    // Docker Registry 로그인
+                    withCredentials([usernamePassword(credentialsId: 'docker-registry-credentials', usernameVariable: 'REGISTRY_USER', passwordVariable: 'REGISTRY_PASS')]) {
+                         sh "docker login -u ${REGISTRY_USER} -p ${REGISTRY_PASS} registry.<your-domain>.com"
+                    }
+
+                    // CI Runner 리포지토리 Clone (Buildpack 및 Scripts 확보)
+                    echo "=== 2. Cloning CI Runner Repo ==="
+                    // 기존 docker-buildpack 폴더가 있다면 삭제 후 새로 Clone
+                    sh 'rm -rf docker-buildpack'
+                    sh "git clone ${RUNNER_REPO_PATH} docker-buildpack"
+                }
+            }
+        }
+
+        stage('Build Base Images') {
+            steps {
+                script {
+                    echo "=== 2.5. Preparing Base Images ==="
+                    
+                    // 캐시용 이미지 Pull (실패해도 진행)
+                    sh "docker pull ${ROOTFS_APP_IMAGE} || true"
+                    sh "docker pull ${ROOTFS_BUILDER_IMAGE} || true"
+
+                    // 이미지 존재 여부 확인 및 조건부 빌드
+                    def appImageExists = sh(script: "docker image inspect ${ROOTFS_APP_IMAGE} > /dev/null 2>&1", returnStatus: true) == 0
+                    def builderImageExists = sh(script: "docker image inspect ${ROOTFS_BUILDER_IMAGE} > /dev/null 2>&1", returnStatus: true) == 0
+
+                    if (appImageExists && builderImageExists) {
+                         echo "✅ Base images already exist. Skipping build."
+                    } else {
+                        echo "⚠️ Base images missing or incomplete. Starting build..."
+                        
+                        dir('docker-buildpack/docker-buildpack') {
+                             sh 'mkdir -p build-cache'
+                             // 빌드팩 사전 다운로드 (네트워크 이슈 방지)
+                             sh "curl -fsSL \"https://github.com/mendix/cf-mendix-buildpack/releases/download/${CF_BUILDPACK_VERSION}/cf-mendix-buildpack.zip\" -o build-cache/cf-mendix-buildpack.zip"
+
+                             // Base Image 빌드 및 푸시
+                             sh "docker build --cache-from ${ROOTFS_APP_IMAGE} -t ${ROOTFS_APP_IMAGE} -f rootfs-app.dockerfile ."
+                             sh "docker build --cache-from ${ROOTFS_BUILDER_IMAGE} -t ${ROOTFS_BUILDER_IMAGE} -f rootfs-builder.dockerfile ."
+                             
+                             sh "docker push ${ROOTFS_APP_IMAGE}"
+                             sh "docker push ${ROOTFS_BUILDER_IMAGE}"
+                        }
+                    }
+                }
+            }
+        }
+
+        stage('Build Mendix App') {
+            steps {
+                script {
+                    echo "=== 3. Building Mendix App (mda) ==="
+                    // python3 build.py 실행을 위해 docker-buildpack/docker-buildpack으로 이동
+                    // 주의: build.py는 --source로 프로젝트 루트(workspace)를 참조해야 함
+                    dir('docker-buildpack/docker-buildpack') {
+                        // ${WORKSPACE}는 Jenkins의 현재 프로젝트 루트
+                        sh "python3 build.py --source ${WORKSPACE} --destination ${WORKSPACE}/build-context build-mda-dir"
+                    }
+                }
+            }
+        }
+
+        stage('Build & Push Final Image') {
+            steps {
+                script {
+                    echo "=== 4. Building Final Docker Image ==="
+                    // provenance=false 옵션 사용
+                    sh """
+                    docker build --provenance=false \
+                        --build-arg ROOTFS_IMAGE=${ROOTFS_APP_IMAGE} \
+                        --build-arg BUILDER_ROOTFS_IMAGE=${ROOTFS_BUILDER_IMAGE} \
+                        -t ${APP_IMAGE} build-context
+                    """
+                    sh "docker push ${APP_IMAGE}"
+                }
+            }
+        }
+
+        stage('Deploy to Kubernetes') {
+            steps {
+                script {
+                    echo "=== Deploying to K3s ==="
+                    // Kube Config 권한 설정
+                    sh "chmod 600 ${KUBE_CONFIG}"
+
+                    // 레지스트리 Secret 생성/갱신
+                    withCredentials([usernamePassword(credentialsId: 'docker-registry-credentials', usernameVariable: 'REGISTRY_USER', passwordVariable: 'REGISTRY_PASS')]) {
+                         // Dry-run으로 yaml 생성 후 apply to avoid exposing credentials in logs
+                         sh """
+                         kubectl --kubeconfig ${KUBE_CONFIG} create secret docker-registry gitlab-auth \
+                             --docker-server=registry.<your-domain>.com \
+                             --docker-username=${REGISTRY_USER} \
+                             --docker-password=${REGISTRY_PASS} \
+                             --dry-run=client -o yaml | kubectl --kubeconfig ${KUBE_CONFIG} apply -f -
+                         """
+                    }
+
+                    // Manifest 적용
+                    sh "kubectl --kubeconfig ${KUBE_CONFIG} apply -f k8s/mendix-app.yaml"
+                    sh "kubectl --kubeconfig ${KUBE_CONFIG} apply -f k8s/postgres.yaml"
+                    
+                    // 이미지 업데이트
+                    sh "kubectl --kubeconfig ${KUBE_CONFIG} set image deployment/mendix-app mendix-app=${APP_IMAGE}"
+
+                    // 배포 상태 확인
+                    def rolloutStatus = sh(script: "kubectl --kubeconfig ${KUBE_CONFIG} rollout status deployment/mendix-app", returnStatus: true)
+                    
+                    if (rolloutStatus != 0) {
+                        echo "Deployment failed! Fetching debug info..."
+                        sh "kubectl --kubeconfig ${KUBE_CONFIG} get pods"
+                        sh "kubectl --kubeconfig ${KUBE_CONFIG} describe pods -l app=mendix-app"
+                        error("Deployment failed.")
+                    }
+                }
+            }
+        }
+    }
+
+    post {
+        always {
+            script {
+                echo 'Cleaning up...'
+                // 빌드 컨텍스트 및 임시 파일 정리
+                sh 'rm -rf build-context docker-buildpack'
+                sh 'docker image prune -f'
+            }
+        }
+    }
+}
